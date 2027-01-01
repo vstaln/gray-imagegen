@@ -42,6 +42,24 @@ A sidecar plugin for [gray](https://github.com/vstaln/gray).
   files over 8 MiB are saved but not inlined.
 - `/imagegen` shows which providers are configured.
 
+## Video
+
+`gray plugin enable imagegen/videogen` adds the `video_gen` tool:
+
+| provider | env key | submit | default model |
+|---|---|---|---|
+| fal | `FAL_KEY` | `queue.fal.run/<model>` (submit → poll status → fetch response) | `fal-ai/pixverse/v6/text-to-video` |
+| deepinfra | `DEEPINFRA_API_KEY` | `api.deepinfra.com/v1/openai/videos` | `PrunaAI/p-video` |
+| xai | `XAI_API_KEY` | `api.x.ai/v1/videos/generations` | `grok-imagine-video` |
+
+Set `<PROVIDER>_VIDEO_MODEL` to pick another model. A video that takes longer
+than about 20 seconds keeps going: the reply gives a job id, and `video_gen
+{action:"status", job:"<id>"}` fetches it later. `/videogen` lists jobs, which
+live in `~/.gray/videogen/jobs.json`.
+
+Video used to be the `videogen` plugin. Anyone who had it keeps it: updating
+moves them here with that part on.
+
 ## Wire methods
 
 `plugin/manifest`, `plugin/tools`, `tool/call`, `command/run`, `plugin/shutdown`

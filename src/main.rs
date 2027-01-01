@@ -9,16 +9,31 @@
 //! HTTP is shelled out to `curl`. The reply carries `images` media (protocol
 //! 1.3) so the model sees the result; files over 8 MiB are saved but not
 //! inlined.
+//!
+//! The former gray-videogen lives in `mods/videogen.rs` as a part that is off
+//! unless switched on. It keeps its `video_gen` tool, `/videogen` command, keys
+//! and `~/.gray/videogen/` job list.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+mod parts;
+#[allow(dead_code)]
+#[path = "mods/videogen.rs"]
+mod videogen;
+
+const PARTS: &[parts::Part] = &[parts::Part {
+    name: "videogen",
+    default: false,
+    description: "the video_gen tool: make a video from text with fal, DeepInfra or xAI",
+}];
+
 const MEDIA_CAP: u64 = 8 * 1024 * 1024;
 
-fn manifest() -> Value {
-    json!({
+fn manifest(parts: &parts::Parts) -> Value {
+    let mut m = json!({
         "name": "imagegen",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": "1.3",
@@ -39,7 +54,18 @@ fn manifest() -> Value {
         }],
         "commands": ["/imagegen"],
         "command_descriptions": {"/imagegen": "show image providers that have keys set"},
-    })
+        "parts": parts.manifest(PARTS),
+    });
+    if parts.on("videogen") {
+        let video = videogen::manifest();
+        for key in ["tools", "commands"] {
+            if let (Some(all), Some(more)) = (m[key].as_array_mut(), video[key].as_array()) {
+                all.extend(more.iter().cloned());
+            }
+        }
+        m["command_descriptions"]["/videogen"] = video["command_descriptions"]["/videogen"].clone();
+    }
+    m
 }
 
 // ---------- helpers ----------------------------------------------------------
@@ -593,16 +619,25 @@ fn run_command(argv: &[&str]) -> String {
     )
 }
 
-fn handle(req: &Value) -> (Option<Value>, bool) {
+fn handle(req: &Value, parts: &parts::Parts) -> (Option<Value>, bool) {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
     let Some(id) = id else {
         return (None, method == "plugin/shutdown");
     };
+    let target = params.get("name").and_then(Value::as_str).unwrap_or("");
+    if parts.on("videogen")
+        && matches!(
+            (method, target),
+            ("tool/call", "video_gen") | ("command/run", "/videogen")
+        )
+    {
+        return videogen::handle(req);
+    }
     let result = match method {
-        "plugin/manifest" => manifest(),
-        "plugin/tools" => json!({ "tools": manifest()["tools"] }),
+        "plugin/manifest" => manifest(parts),
+        "plugin/tools" => json!({ "tools": manifest(parts)["tools"] }),
         "tool/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("args").cloned().unwrap_or(Value::Null);
@@ -627,8 +662,9 @@ fn handle(req: &Value) -> (Option<Value>, bool) {
 }
 
 fn main() -> std::io::Result<()> {
+    let parts = parts::Parts::load("imagegen", PARTS);
     if std::env::args().nth(1).as_deref() == Some("manifest") {
-        println!("{}", manifest());
+        println!("{}", manifest(&parts));
         return Ok(());
     }
     let stdin = std::io::stdin();
@@ -638,7 +674,7 @@ fn main() -> std::io::Result<()> {
         let Ok(req) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let (reply, exit) = handle(&req);
+        let (reply, exit) = handle(&req, &parts);
         if let Some(reply) = reply {
             writeln!(stdout, "{reply}")?;
             stdout.flush()?;
@@ -655,9 +691,16 @@ mod tests {
     use super::*;
 
     fn call(method: &str, params: Value) -> Value {
-        handle(&json!({ "id": 1, "method": method, "params": params }))
-            .0
-            .unwrap()
+        call_with(&[], method, params)
+    }
+
+    fn call_with(on: &[&'static str], method: &str, params: Value) -> Value {
+        handle(
+            &json!({ "id": 1, "method": method, "params": params }),
+            &parts::Parts::with(on),
+        )
+        .0
+        .unwrap()
     }
 
     #[test]
@@ -691,6 +734,7 @@ mod tests {
 
     #[test]
     fn no_provider_is_clear_error() {
+        let _env = parts::env_lock();
         for k in [
             "OPENROUTER_API_KEY",
             "OPENAI_API_KEY",
@@ -715,6 +759,7 @@ mod tests {
 
     #[test]
     fn explicit_provider_needs_its_key() {
+        let _env = parts::env_lock();
         unsafe { std::env::remove_var("FAL_KEY") };
         let r = call(
             "tool/call",
@@ -760,7 +805,39 @@ mod tests {
 
     #[test]
     fn shutdown_replies_then_exits() {
-        let (reply, exit) = handle(&json!({ "id": 2, "method": "plugin/shutdown" }));
+        let (reply, exit) = handle(
+            &json!({ "id": 2, "method": "plugin/shutdown" }),
+            &parts::Parts::with(&[]),
+        );
         assert!(reply.is_some() && exit);
+    }
+
+    #[test]
+    fn video_is_offered_only_while_its_part_is_on() {
+        let m = call("plugin/manifest", Value::Null)["result"].clone();
+        assert_eq!(m["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(m["commands"], json!(["/imagegen"]));
+        assert_eq!(m["parts"][0]["name"], "videogen");
+        assert_eq!(m["parts"][0]["default"], false);
+        let m = call_with(&["videogen"], "plugin/manifest", Value::Null)["result"].clone();
+        assert_eq!(m["tools"][1]["name"], "video_gen");
+        assert_eq!(m["commands"], json!(["/imagegen", "/videogen"]));
+    }
+
+    #[test]
+    fn video_calls_reach_the_part() {
+        let _env = parts::env_lock();
+        let args = json!({ "name": "video_gen", "args": {"prompt": ""}, "session": {} });
+        let off = call("tool/call", args.clone())["result"]["content"].clone();
+        assert!(off.as_str().unwrap().contains("unknown tool"));
+        let on = call_with(&["videogen"], "tool/call", args)["result"].clone();
+        assert_eq!(on["is_error"], true);
+        assert!(!on["content"].as_str().unwrap().contains("unknown tool"));
+        let r = call_with(
+            &["videogen"],
+            "command/run",
+            json!({ "name": "/videogen", "argv": [] }),
+        );
+        assert!(r["result"]["text"].as_str().unwrap().contains("videogen"));
     }
 }
