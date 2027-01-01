@@ -10,7 +10,6 @@
 //! HTTP is shelled out to `curl`; keys come from FAL_KEY, DEEPINFRA_API_KEY,
 //! XAI_API_KEY — never hardcoded.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
